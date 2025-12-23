@@ -1,18 +1,13 @@
 # Python
-backend/.venv/
-backend/__pycache__/
-backend/**/*.pyc
+__pycache__/
+*.pyc
+.venv/
+venv/
 
-# Node / Next.js
-frontend/node_modules/
+# Next.js
 frontend/.next/
-frontend/.turbo/
+frontend/node_modules/
 
-# Logs
-*.log
-
-# OS / editor
+# OS
 .DS_Store
 Thumbs.db
-.vscode/
-.idea/
