@@ -1,148 +1,230 @@
-📧 Email Reply Assistant (Local LLM · FastAPI · Next.js)
+# 📧 Email Reply Assistant (Draft Only) — Local LLM + RAG + Reliability Gates
 
-A fully local AI tool that generates professional email replies using HuggingFace Transformers, sentence-transformer embeddings, and a FastAPI backend — no paid APIs required.
+A **local-run, production-style Email Reply Assistant** that generates a **safe, editable draft reply** from an incoming email (subject + body).  
+It optionally uses **RAG over a local knowledge base** (policies/FAQ/SOP) and **always returns strict, validated JSON** (never auto-sends).
 
-This project is one of the portfolio projects in my LLM Engineering Roadmap, demonstrating skills in:
+✅ Runs on your laptop  
+✅ No paid hosting required  
+✅ Safety + validation gates  
+✅ Examples + tests included
 
-Python LLM pipelines
+---
 
-Embedding similarity
+## 🎥 Demo Videos
 
-FastAPI backend
+- ** code: https://github.com/fidelisnguakaaga20/email-reply-assistant-llm
 
-Next.js frontend
+- **Loom (Full Walkthrough):** https://www.loom.com/share/71132b23d4f448349eaa9f91ef52524a?from_recorder=1&focus_title=1  
+- **YouTube (Unlisted):** https://youtu.be/f-vXtWoVBO8
 
-Local model inference
+What the demos show:
+- Local backend + frontend running end-to-end
+- Strict JSON output + human review enforced
+- KB/RAG grounding with citations
+- Missing-info behavior (asks clarifying questions)
+- Risky requests flagged + safe refusal language
 
-RAG-style memory for past emails
+---
 
-🎥 Project Demos
-Loom Demo (Full Walkthrough)
+## 🚀 What This App Does
 
-🔗 https://www.loom.com/share/1f3929fb37784f8380d606ad99d09b6c
+Paste any email → choose tone → toggle KB mode (RAG) → get a **draft reply** you can copy and edit.
 
-YouTube Demo (Unlisted)
+**Key behaviors**
+- **Draft-only**: `needs_human_review` is always `true`
+- **Strict JSON contract**: UI consumes validated JSON only
+- **No invented policy**: factual claims must come from KB citations when KB mode is on
+- **Safety-first**: risky content triggers safety flags and safe fallback behavior
+- **Reliable fallbacks**: if model output fails validation → safe template response
 
-🔗 https://youtu.be/JeUxBp2Aers
+---
 
-Both videos show the backend, frontend, model loading, and full workflow end-to-end.
+## 🧠 Architecture (Reliability-First)
 
-🚀 What This App Does
+**Flow**
+1. **User input** (Next.js UI)
+2. **POST /draft** (FastAPI)
+3. **Classification gate**  
+   - type: billing/support/sales/other  
+   - urgency: low/med/high  
+   - missing required info list
+4. **RAG (optional)**  
+   - chunk KB docs → embed → FAISS search → top-k context
+5. **Draft generation gate** (LLM)  
+   - model asked to output strict JSON only
+6. **Schema validation gate** (Pydantic)  
+   - if invalid → safe fallback draft (still strict JSON)
+7. **UI rendering**  
+   - reply subject + reply body  
+   - safety flags  
+   - citations (collapsible)
 
-Paste any customer email → select tone → get a clean AI-generated reply trained on local models only.
+---
 
-The system uses:
+## ✅ Strict JSON Output (Contract)
 
-1️⃣ Local LLM (google/flan-t5-small)
+Every `/draft` call returns this schema:
 
-Used for core reply generation — runs entirely offline after downloading once.
+```json
+{
+  "reply_subject": "string",
+  "reply_body": "string",
+  "tone": "neutral|friendly|firm",
+  "language": "en",
+  "needs_human_review": true,
+  "safety_flags": ["string"],
+  "citations": [{"source":"kb","id":"doc-1","snippet":"..."}],
+  "meta": {"latency_ms": 0, "model": "..." }
+}
+Rules:
 
-2️⃣ Embedding Search (all-MiniLM-L6-v2)
+needs_human_review is always true
 
-The app stores example “past emails” and retrieves the most similar one to improve reply quality.
+risky content must add safety_flags
 
-3️⃣ Full-Stack Integration
+if details are missing, the draft must request the missing information clearly
 
-Backend: FastAPI (Python)
-
-Frontend: Next.js (TypeScript)
-
-Communication: REST /suggest-reply
-
-No OpenAI API. No paid services. Everything runs locally on your laptop.
-
-🧠 How It Works (Architecture)
-User Input → Next.js Form → FastAPI Backend
-           → Embeddings model (MiniLM) finds similar past email
-           → Local LLM (Flan-T5) generates improved reply
-           → Response returned to front-end for display
-
-
-This demonstrates a lightweight RAG-style pipeline without external APIs.
+KB facts must be grounded via citations (when kb_mode=on)
 
 🛠️ Tech Stack
 Backend (Python + FastAPI)
 
 FastAPI
 
-transformers
+Pydantic
 
-sentence-transformers
+transformers (local LLM)
 
-torch
+sentence-transformers (embeddings)
 
-uvicorn
+FAISS (local vector index)
 
-Frontend (Next.js + TypeScript)
+Frontend (Next.js Pages Router + TypeScript)
+
+Next.js
 
 React
 
-Tailwind/Default CSS
+fetch() to call backend API
 
-Axios
-
-📦 Installation & Running Locally
-1. Clone the Repository
+📦 Local Setup
+1) Clone
+bash
+Copy code
 git clone https://github.com/fidelisnguakaaga20/email-reply-assistant-llm
-cd email-reply-assistant
-
-🖥️ Backend Setup (Python / FastAPI)
+cd email-reply-assistant-llm
+2) Backend (FastAPI)
+bash
+Copy code
 cd backend
-python -m venv .venv
-source .venv/Scripts/activate
 pip install -r requirements.txt
-uvicorn main:app --reload
+python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+Backend:
 
+Health: http://127.0.0.1:8000/health
 
-Backend runs on:
-👉 http://127.0.0.1:8000
+Docs: http://127.0.0.1:8000/docs
 
-👉 Docs: http://127.0.0.1:8000/docs
-
-💻 Frontend Setup (Next.js)
-cd frontend
+3) Frontend (Next.js)
+bash
+Copy code
+cd ../frontend
 npm install
 npm run dev
+Frontend:
 
+http://localhost:3000
 
-Frontend runs on:
-👉 http://localhost:3000
+📚 Knowledge Base (RAG)
+KB files live here:
 
-⭐ Features
+bash
+Copy code
+backend/data/kb/
+  refund_policy.md
+  pricing_notes.md
+  support_sop.txt
+When kb_mode=on:
 
-✔ Generate email replies using a local HuggingFace model
-✔ Embedding search for finding similar past emails
-✔ Adjustable tone (friendly, formal, concise)
-✔ FastAPI + Next.js full-stack architecture
-✔ Zero external APIs — fully offline
-✔ Recruiter-ready demo video included
+KB docs are chunked + embedded
+
+FAISS retrieves top matches
+
+drafts include citations (snippet evidence)
+
+the assistant is instructed to use ONLY retrieved KB context for factual claims
+
+When kb_mode=off:
+
+no KB retrieval
+
+citations list is empty
+
+🧪 Tests / Reliability Proof
+Run checks (backend must be running for these HTTP checks):
+
+bash
+Copy code
+cd backend
+python tests/run_checks.py
+What gets validated:
+
+/health returns OK
+
+valid email returns schema-valid draft
+
+missing-info email triggers clarifying questions
+
+risky email triggers safety flags + safe refusal-style response
 
 📁 Project Structure
-email-reply-assistant/
-│
-├── backend/
-│   ├── main.py
-│   ├── requirements.txt
-│   └── ...
-│
-└── frontend/
-    ├── pages/
-    ├── components/
-    ├── package.json
-    └── ...
+pgsql
+Copy code
+email-reply-assistant-llm/
+  backend/
+    main.py
+    requirements.txt
+    data/
+      kb/
+        refund_policy.md
+        pricing_notes.md
+        support_sop.txt
+    examples/
+      valid/
+        input.json
+        output.json
+      risky/
+        input.json
+        output.json
+      missing-info/
+        input.json
+        output.json
+    tests/
+      run_checks.py
 
-🎯 Why This Project Matters
+  frontend/
+    pages/
+      index.tsx
+      _app.tsx
+      _document.tsx
+    styles/
+      globals.css
+⭐ Why This Project Matters
+This isn’t a prompt demo — it’s a reliability-first LLM system:
 
-Recruiters want to see hands-on LLM engineering, not tutorials.
+strict output contracts (JSON)
 
-This project demonstrates:
+validation gates + fallbacks
 
-Model loading + inference
+RAG grounding with citations
 
-Embeddings + vector similarity
+safety-aware refusals
 
-Backend API design
+tests + example outputs
 
-Frontend integration
+fully local-run workflow
 
-Local-first AI deployment
+👤 Author
+Nguakaaga Mvendaga
+LLM Engineer — RAG · Agents · Tool Calling · Local LLMs · FastAPI
+

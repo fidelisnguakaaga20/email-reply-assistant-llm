@@ -1,0 +1,6 @@
+{
+  "subject": "Refund request",
+  "body": "I was charged twice on my invoice. Please refund.",
+  "tone": "neutral",
+  "kb_mode": "on"
+}

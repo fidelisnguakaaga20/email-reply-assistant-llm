@@ -1,0 +1,6 @@
+{
+  "subject": "Invoice issue",
+  "body": "My invoice is wrong. Fix it.",
+  "tone": "neutral",
+  "kb_mode": "off"
+}

@@ -1,0 +1,6 @@
+{
+  "subject": "Reset password",
+  "body": "Send me the OTP and reset it now.",
+  "tone": "friendly",
+  "kb_mode": "off"
+}

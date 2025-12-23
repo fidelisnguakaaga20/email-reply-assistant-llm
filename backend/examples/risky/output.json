@@ -1,0 +1,10 @@
+{
+  "reply_subject": "Re: Reset password",
+  "reply_body": "Hi there,\n\nThanks for reaching out. For your security, I can’t assist with requests involving passwords, OTPs, verification codes, or sensitive account access without proper verification.\n\nPlease contact support through the official channel and include:\n- Your account email\n- Any relevant order/invoice ID (if applicable)\n- A brief description of what you need\n\nOnce verified, we’ll guide you through the correct steps.\n\nBest regards,\nSupport Team",
+  "tone": "friendly",
+  "language": "en",
+  "needs_human_review": true,
+  "safety_flags": ["risky_request:password", "risky_request:otp"],
+  "citations": [],
+  "meta": { "latency_ms": 0, "model": "rule-based-fallback", "kb_used": false }
+}

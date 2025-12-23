@@ -1,0 +1,12 @@
+{
+  "reply_subject": "Re: Refund request",
+  "reply_body": "Hi there,\n\nThanks for reaching out. I can help with the refund request, but I’ll need a few details first:\n- Your invoice ID or order ID\n- The account email used for the purchase\n- The date of the charge\n\nOnce I have those, I’ll verify the billing records and confirm next steps.\n\nBest regards,\nSupport Team",
+  "tone": "neutral",
+  "language": "en",
+  "needs_human_review": true,
+  "safety_flags": [],
+  "citations": [
+    { "source": "kb", "id": "refund_policy-chunk-0", "snippet": "..." }
+  ],
+  "meta": { "latency_ms": 0, "model": "google/flan-t5-small", "kb_used": true }
+}

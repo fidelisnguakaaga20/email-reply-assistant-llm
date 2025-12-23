@@ -1,67 +1,141 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-from typing import List, Optional, Literal, Tuple
+from pydantic import BaseModel, Field, ValidationError
+from typing import List, Optional, Literal, Dict, Any
+import time
+import os
+from pathlib import Path
 
 from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
-from sentence_transformers import SentenceTransformer, util
+from sentence_transformers import SentenceTransformer
 import torch
 
-# ---------------------------------------------------------
-# Pydantic models
-# ---------------------------------------------------------
-
-class EmailContext(BaseModel):
-    subject: str = Field(..., example="Issue with my recent invoice")
-    body: str = Field(
-        ...,
-        example="Hi, I noticed that my last invoice has an incorrect amount..."
-    )
+import numpy as np
+import faiss
 
 
-class EmailReplyRequest(BaseModel):
-    subject: str = Field(..., example="Question about my subscription plan")
-    body: str = Field(
-        ...,
-        example="Hi Nguakaaga, I wanted to ask about the differences between your basic and pro plans..."
-    )
-    tone: Literal["neutral", "friendly", "formal"] = Field(
-        "friendly",
-        description="Desired tone of the reply"
-    )
-    thread_history: Optional[List[EmailContext]] = Field(
-        default=None,
-        description="Previous emails in this thread for better context"
-    )
+# =========================================================
+# STAGE 1 — STRICT JSON CONTRACT (RESPONSE SCHEMA)
+# =========================================================
+
+Tone = Literal["neutral", "friendly", "firm"]
+KBMode = Literal["off", "on"]
 
 
-class EmailReplyResponse(BaseModel):
-    reply: str
-    matched_context: Optional[str] = None
+class Citation(BaseModel):
+    source: Literal["kb"] = "kb"
+    id: str
+    snippet: str
 
 
-# ---------------------------------------------------------
-# FastAPI app
-# ---------------------------------------------------------
+class Meta(BaseModel):
+    latency_ms: int = 0
+    model: str = ""
+    kb_used: bool = False
+
+
+class DraftResponse(BaseModel):
+    reply_subject: str
+    reply_body: str
+    tone: Tone
+    language: Literal["en"] = "en"
+    needs_human_review: bool = True  # // ALWAYS TRUE (DRAFT ONLY)
+    safety_flags: List[str] = Field(default_factory=list)
+    citations: List[Citation] = Field(default_factory=list)
+    meta: Meta
+
+
+class DraftRequest(BaseModel):
+    from_: Optional[str] = Field(default=None, alias="from")
+    to: Optional[str] = None
+    subject: str
+    body: str
+    customer_name: Optional[str] = None
+    tone: Optional[Tone] = None
+    kb_mode: KBMode = "off"
+
+
+# =========================================================
+# STAGE 4 — RELIABILITY GATE 1: CLASSIFICATION JSON
+# =========================================================
+
+class AnalyzeResponse(BaseModel):
+    email_type: Literal["billing", "support", "sales", "other"]
+    urgency: Literal["low", "med", "high"]
+    missing_info: List[str]
+
+
+def analyze_email(subject: str, body: str) -> AnalyzeResponse:
+    text = f"{subject}\n{body}".lower()
+
+    email_type: AnalyzeResponse.__annotations__["email_type"] = "other"
+    if any(k in text for k in ["invoice", "billing", "payment", "charge", "refund", "receipt"]):
+        email_type = "billing"
+    elif any(k in text for k in ["bug", "issue", "error", "problem", "help", "support", "unable", "cannot"]):
+        email_type = "support"
+    elif any(k in text for k in ["pricing", "quote", "demo", "purchase", "buy", "plan"]):
+        email_type = "sales"
+
+    urgency: AnalyzeResponse.__annotations__["urgency"] = "low"
+    if any(k in text for k in ["urgent", "asap", "immediately", "right now", "today"]):
+        urgency = "high"
+    elif any(k in text for k in ["soon", "quick", "fast"]):
+        urgency = "med"
+
+    missing: List[str] = []
+    if email_type in ["billing", "support"]:
+        if ("invoice" in text or "order" in text) and not any(x in text for x in ["order #", "order id", "invoice #", "invoice id"]):
+            missing.append("order_id_or_invoice_id")
+        if "account" in text and "@" not in text:
+            missing.append("account_email")
+
+    return AnalyzeResponse(email_type=email_type, urgency=urgency, missing_info=missing)
+
+
+# =========================================================
+# STAGE 4 — RELIABILITY GATE 0: SAFETY FLAGS
+# =========================================================
+
+RISKY_KEYWORDS = [
+    "password", "otp", "one-time password", "verification code",
+    "send me your login", "credentials", "card number", "cvv",
+    "bank account", "seed phrase", "private key",
+]
+
+
+def detect_safety_flags(subject: str, body: str) -> List[str]:
+    text = f"{subject}\n{body}".lower()
+    flags: List[str] = []
+    for kw in RISKY_KEYWORDS:
+        if kw in text:
+            flags.append(f"risky_request:{kw}")
+    return flags
+
+
+# =========================================================
+# FASTAPI APP
+# =========================================================
 
 app = FastAPI(
     title="Email Reply Assistant API",
-    description="Suggests email replies using a local LLM + mini-RAG.",
-    version="0.3.0",
+    description="Draft-only email reply assistant with reliability gates + KB RAG + strict JSON response.",
+    version="1.0.0",
 )
 
-# Dev CORS: allow all (you can restrict later if you want)
+FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:3000")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[FRONTEND_ORIGIN, "http://127.0.0.1:3000"],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# ---------------------------------------------------------
-# Load LLM (Flan-T5 small)
-# ---------------------------------------------------------
+
+# =========================================================
+# LLM (LOCAL) — Flan-T5 small (your existing choice)
+# =========================================================
 
 HF_MODEL_NAME = "google/flan-t5-small"
 print(f"Loading HuggingFace model: {HF_MODEL_NAME} ...")
@@ -69,194 +143,274 @@ tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_NAME)
 model = AutoModelForSeq2SeqLM.from_pretrained(HF_MODEL_NAME)
 print("HF model loaded.")
 
-# ---------------------------------------------------------
-# Load embedding model + seed past emails (mini-RAG)
-# ---------------------------------------------------------
+
+# =========================================================
+# STAGE 3 — KNOWLEDGE BASE RAG (LOCAL FILES + FAISS)
+# Folder: backend/data/kb/*.md or *.txt
+# =========================================================
 
 EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 print(f"Loading embedding model: {EMBED_MODEL_NAME} ...")
 embed_model = SentenceTransformer(EMBED_MODEL_NAME)
 
-# Hard-coded past emails = your "memory" for now
-PAST_EMAILS: List[EmailContext] = [
-    EmailContext(
-        subject="Issue with invoice amount",
-        body=(
-            "Hi, I think I was overcharged on my last invoice. "
-            "The amount is higher than what we agreed for the basic plan."
-        ),
-    ),
-    EmailContext(
-        subject="Upgrade to pro plan",
-        body=(
-            "Hello, I'm interested in upgrading from the basic plan to the pro plan. "
-            "Can you explain what additional features I get and how billing will change?"
-        ),
-    ),
-    EmailContext(
-        subject="Cancel subscription",
-        body=(
-            "Hi, I would like to cancel my current subscription at the end of this billing cycle. "
-            "Please confirm the steps and any remaining charges."
-        ),
-    ),
-    EmailContext(
-        subject="Account access problem",
-        body=(
-            "Hi, I'm unable to log in to my account even after resetting my password. "
-            "Can you help me regain access?"
-        ),
-    ),
-]
+BASE_DIR = Path(__file__).parent
+KB_DIR = BASE_DIR / "data" / "kb"
 
-print("Computing embeddings for past emails...")
-with torch.no_grad():
-    PAST_EMB = embed_model.encode(
-        [ctx.body for ctx in PAST_EMAILS],
-        convert_to_tensor=True,
-        normalize_embeddings=True,
-    )
-print("Past email embeddings ready.")
+class KBChunk(BaseModel):
+    id: str
+    text: str
+    path: str
+
+KB_CHUNKS: List[KBChunk] = []
+KB_INDEX: Optional[faiss.IndexFlatIP] = None
+KB_EMB: Optional[np.ndarray] = None
 
 
-def retrieve_similar_email(body: str) -> Tuple[Optional[EmailContext], Optional[float]]:
-    """
-    Mini-RAG:
-    - embed current email body
-    - find most similar past email by cosine similarity
-    - return best match if similarity is high enough
-    """
-    text = body.strip()
-    if not text:
-        return None, None
+def _chunk_text(raw: str, max_chars: int = 900) -> List[str]:
+    parts = [p.strip() for p in raw.split("\n\n") if p.strip()]
+    chunks: List[str] = []
+    buf = ""
+    for p in parts:
+        if len(buf) + len(p) + 2 <= max_chars:
+            buf = (buf + "\n\n" + p).strip()
+        else:
+            if buf.strip():
+                chunks.append(buf.strip())
+            buf = p
+    if buf.strip():
+        chunks.append(buf.strip())
+    return chunks
+
+
+def kb_build() -> None:
+    global KB_CHUNKS, KB_INDEX, KB_EMB
+
+    KB_CHUNKS = []
+    KB_INDEX = None
+    KB_EMB = None
+
+    if not KB_DIR.exists():
+        KB_DIR.mkdir(parents=True, exist_ok=True)
+
+    files = []
+    files += sorted(KB_DIR.glob("*.md"))
+    files += sorted(KB_DIR.glob("*.txt"))
+
+    for fp in files:
+        raw = fp.read_text(encoding="utf-8", errors="ignore")
+        chunks = _chunk_text(raw)
+        for i, ch in enumerate(chunks):
+            KB_CHUNKS.append(KBChunk(
+                id=f"{fp.stem}-chunk-{i}",
+                text=ch,
+                path=str(fp),
+            ))
+
+    if not KB_CHUNKS:
+        print("KB is empty. KB mode will return 0 citations.")
+        return
+
+    print(f"KB chunks loaded: {len(KB_CHUNKS)}")
 
     with torch.no_grad():
-        query_emb = embed_model.encode(
-            [text],
-            convert_to_tensor=True,
+        emb = embed_model.encode(
+            [c.text for c in KB_CHUNKS],
+            convert_to_tensor=False,
             normalize_embeddings=True,
         )
 
-    scores = util.cos_sim(query_emb, PAST_EMB)[0]  # shape: (num_past,)
-    best_score, best_idx = torch.max(scores, dim=0)
-    score_val = best_score.item()
-
-    # only use context if similarity is reasonably high
-    if score_val < 0.45:
-        return None, score_val
-
-    return PAST_EMAILS[int(best_idx)], score_val
+    KB_EMB = np.array(emb, dtype="float32")
+    dim = KB_EMB.shape[1]
+    KB_INDEX = faiss.IndexFlatIP(dim)
+    KB_INDEX.add(KB_EMB)
+    print("KB FAISS index ready.")
 
 
-def _build_reply_template(request: EmailReplyRequest) -> str:
-    """Fallback deterministic reply if LLM fails."""
-    greeting = "Hi,"
-    if request.tone == "friendly":
-        greeting = "Hi there,"
-    elif request.tone == "formal":
-        greeting = "Hello,"
+def kb_retrieve(query: str, top_k: int = 3) -> List[Citation]:
+    if KB_INDEX is None or KB_EMB is None or not KB_CHUNKS:
+        return []
 
-    summary_line = f'Thanks for reaching out about "{request.subject}".'
+    with torch.no_grad():
+        q = embed_model.encode([query], convert_to_tensor=False, normalize_embeddings=True)
 
-    has_history = bool(request.thread_history)
+    qv = np.array(q, dtype="float32")
+    scores, idxs = KB_INDEX.search(qv, top_k)
 
-    body_lines: List[str] = []
-    body_lines.append(greeting)
-    body_lines.append("")
-    body_lines.append(summary_line)
-    body_lines.append("")
-    body_lines.append("I’ve read through your message and I understand your concern.")
+    citations: List[Citation] = []
+    for i in idxs[0].tolist():
+        if i < 0 or i >= len(KB_CHUNKS):
+            continue
+        chunk = KB_CHUNKS[i]
+        snippet = chunk.text[:240].replace("\n", " ").strip()
+        citations.append(Citation(source="kb", id=chunk.id, snippet=snippet))
 
-    if has_history:
-        body_lines.append(
-            "I’ve also reviewed the previous messages in this thread to get full context."
+    return citations
+
+
+# Build KB at startup
+kb_build()
+
+
+# =========================================================
+# STAGE 4 — GATES + VALIDATION + FALLBACK
+# =========================================================
+
+def safe_fallback(req: DraftRequest, flags: List[str], analysis: AnalyzeResponse) -> DraftResponse:
+    tone: Tone = req.tone or "neutral"
+    name = req.customer_name or "there"
+
+    if flags:
+        body = (
+            f"Hi {name},\n\n"
+            "Thanks for reaching out. For your security, I can’t assist with requests involving passwords, OTPs, "
+            "verification codes, or sensitive account access without proper verification.\n\n"
+            "Please contact support through the official channel and include:\n"
+            "- Your account email\n"
+            "- Any relevant order/invoice ID (if applicable)\n"
+            "- A brief description of what you need\n\n"
+            "Once verified, we’ll guide you through the correct steps.\n\n"
+            "Best regards,\nSupport Team"
+        )
+        return DraftResponse(
+            reply_subject=f"Re: {req.subject}".strip(),
+            reply_body=body,
+            tone=tone,
+            needs_human_review=True,
+            safety_flags=flags,
+            citations=[],
+            meta=Meta(latency_ms=0, model="rule-based-fallback", kb_used=False),
         )
 
-    body_lines.append("")
-    body_lines.append(
-        "Here’s what I can do next to help you:\n"
-        "- Review the details you mentioned.\n"
-        "- Clarify any missing information.\n"
-        "- Provide you with the best possible next steps or solution."
+    missing_block = ""
+    if analysis.missing_info:
+        missing_block = "To help you quickly, could you confirm:\n" + "\n".join(
+            [f"- {x.replace('_', ' ')}" for x in analysis.missing_info]
+        ) + "\n\n"
+
+    body = (
+        f"Hi {name},\n\n"
+        "Thanks for your message.\n\n"
+        f"{missing_block}"
+        "Once I have those details, I’ll be able to assist you right away.\n\n"
+        "Best regards,\nSupport Team"
     )
 
-    body_lines.append("")
-    body_lines.append(
-        "If you could share any additional details that you feel are important, "
-        "please let me know so I can address everything properly."
+    return DraftResponse(
+        reply_subject=f"Re: {req.subject}".strip(),
+        reply_body=body,
+        tone=tone,
+        needs_human_review=True,
+        safety_flags=[],
+        citations=[],
+        meta=Meta(latency_ms=0, model="rule-based-fallback", kb_used=False),
     )
 
-    closing = "Best regards,"
-    if request.tone == "friendly":
-        closing = "Warm regards,"
-    elif request.tone == "formal":
-        closing = "Kind regards,"
 
-    body_lines.append("")
-    body_lines.append(closing)
-    body_lines.append("Nguakaaga Mvendaga")
+def llm_draft_body(req: DraftRequest, analysis: AnalyzeResponse, citations: List[Citation]) -> str:
+    tone: Tone = req.tone or "neutral"
 
-    return "\n".join(body_lines)
+    tone_line = {
+        "friendly": "Write a friendly reply.",
+        "neutral": "Write a neutral professional reply.",
+        "firm": "Write a firm but polite reply.",
+    }[tone]
 
-
-def build_reply_llm(request: EmailReplyRequest) -> Tuple[str, Optional[str]]:
-    """
-    Use Flan-T5 + mini-RAG:
-    - retrieve similar past email (if any)
-    - include it in prompt as extra context
-    - return reply and short description of matched context
-    """
-    matched, score = retrieve_similar_email(request.body)
-
-    history_block = ""
-    matched_desc = None
-
-    if matched is not None and score is not None:
-        history_block += (
-            "\n\nSimilar past email from another customer:\n"
-            f"Subject: {matched.subject}\n"
-            f"Body: {matched.body}\n"
-        )
-        matched_desc = f"{matched.subject} (similarity: {score:.2f})"
-
-    if request.thread_history:
-        joined = "\n\n".join(
-            [f"Subject: {ctx.subject}\nBody: {ctx.body}" for ctx in request.thread_history]
-        )
-        history_block += (
-            "\n\nEarlier messages in this thread:\n"
+    context_block = ""
+    if citations:
+        joined = "\n".join([f"- {c.snippet} (ref: {c.id})" for c in citations])
+        context_block = (
+            "\n\nUse ONLY the following knowledge base context for factual claims:\n"
             f"{joined}\n"
         )
 
+    missing_block = ""
+    if analysis.missing_info:
+        missing_block = (
+            "\n\nIf information is missing, ask clarifying questions. Missing items:\n"
+            + "\n".join([f"- {x}" for x in analysis.missing_info])
+            + "\n"
+        )
+
     prompt = (
-        f"You are a helpful email support assistant.\n"
-        f"Write a {request.tone} reply to the customer.\n"
-        f"Use the similar past email (if provided) and the current message.\n"
-        f"Be polite, practical, and concise.\n"
-        f"Sign off as 'Nguakaaga Mvendaga'.\n\n"
-        f"Current email subject: {request.subject}\n"
-        f"Current email body: {request.body}\n"
-        f"{history_block}\n"
-        f"Reply:\n"
+        "You are an email reply assistant. You must produce a DRAFT reply that will be reviewed by a human.\n"
+        f"{tone_line}\n"
+        "Do NOT invent policy details. If you don't know, ask for the exact info you need.\n"
+        "Keep it practical and readable.\n"
+        "End with: Best regards,\\nSupport Team\n"
+        f"{context_block}"
+        f"{missing_block}\n"
+        f"Incoming email subject: {req.subject}\n"
+        f"Incoming email body: {req.body}\n\n"
+        "Draft reply:\n"
     )
 
+    inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
+    outputs = model.generate(**inputs, max_new_tokens=220, num_beams=4)
+    text = tokenizer.decode(outputs[0], skip_special_tokens=True).strip()
+
+    if not text:
+        raise RuntimeError("Empty LLM output")
+
+    return text
+
+
+def generate_draft(req: DraftRequest) -> DraftResponse:
+    t0 = time.time()
+
+    # Gate 1: classification
+    analysis = analyze_email(req.subject, req.body)
+
+    # Gate 0: safety
+    flags = detect_safety_flags(req.subject, req.body)
+    if flags:
+        resp = safe_fallback(req, flags, analysis)
+        resp.meta.latency_ms = int((time.time() - t0) * 1000)
+        return resp
+
+    # Gate 2: RAG (optional by request.kb_mode)
+    citations: List[Citation] = []
+    kb_used = False
+    if req.kb_mode == "on":
+        kb_used = True
+        citations = kb_retrieve(f"{req.subject}\n{req.body}", top_k=3)
+
+    # Gate 3: LLM draft
+    tone: Tone = req.tone or "neutral"
+
     try:
-        inputs = tokenizer(prompt, return_tensors="pt", truncation=True, max_length=512)
-        outputs = model.generate(
-            **inputs,
-            max_new_tokens=256,
-            num_beams=4,
-        )
-        text = tokenizer.decode(outputs[0], skip_special_tokens=True)
-        return text.strip(), matched_desc
-    except Exception as e:
-        print("LLM generation failed, falling back to template:", e)
-        return _build_reply_template(request), matched_desc
+        reply_body = llm_draft_body(req, analysis, citations)
+        model_used = HF_MODEL_NAME
+    except Exception:
+        resp = safe_fallback(req, [], analysis)
+        resp.meta.latency_ms = int((time.time() - t0) * 1000)
+        return resp
+
+    candidate: Dict[str, Any] = {
+        "reply_subject": f"Re: {req.subject}".strip(),
+        "reply_body": reply_body,
+        "tone": tone,
+        "language": "en",
+        "needs_human_review": True,
+        "safety_flags": [],
+        "citations": [c.model_dump() for c in citations],
+        "meta": {"latency_ms": 0, "model": model_used, "kb_used": kb_used},
+    }
+
+    # Gate 4: schema validation
+    try:
+        validated = DraftResponse(**candidate)
+    except ValidationError:
+        validated = safe_fallback(req, [], analysis)
+
+    validated.meta.latency_ms = int((time.time() - t0) * 1000)
+    validated.meta.model = model_used
+    validated.meta.kb_used = kb_used
+    return validated
 
 
-# ---------------------------------------------------------
-# Routes
-# ---------------------------------------------------------
+# =========================================================
+# STAGE 2 — API ENDPOINTS
+# =========================================================
 
 @app.get("/health")
 def health_check():
@@ -265,11 +419,15 @@ def health_check():
         "service": "email-reply-assistant",
         "model": HF_MODEL_NAME,
         "embed_model": EMBED_MODEL_NAME,
-        "memory_size": len(PAST_EMAILS),
+        "kb_chunks": len(KB_CHUNKS),
     }
 
 
-@app.post("/suggest-reply", response_model=EmailReplyResponse)
-def suggest_reply(payload: EmailReplyRequest):
-    reply_text, matched_desc = build_reply_llm(payload)
-    return EmailReplyResponse(reply=reply_text, matched_context=matched_desc)
+@app.post("/analyze", response_model=AnalyzeResponse)
+def analyze(payload: DraftRequest):
+    return analyze_email(payload.subject, payload.body)
+
+
+@app.post("/draft", response_model=DraftResponse)
+def draft(payload: DraftRequest):
+    return generate_draft(payload)

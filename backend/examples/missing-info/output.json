@@ -1,0 +1,10 @@
+{
+  "reply_subject": "Re: Invoice issue",
+  "reply_body": "Hi there,\n\nThanks for your message.\n\nTo help you quickly, could you confirm:\n- order id or invoice id\n- account email\n\nOnce I have those details, I’ll be able to assist you right away.\n\nBest regards,\nSupport Team",
+  "tone": "neutral",
+  "language": "en",
+  "needs_human_review": true,
+  "safety_flags": [],
+  "citations": [],
+  "meta": { "latency_ms": 0, "model": "rule-based-fallback", "kb_used": false }
+}
